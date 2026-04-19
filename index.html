@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>High-Perf Three.js Gesture Particles</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; color: #fff; font-family: sans-serif; }
+        canvas { display: block; }
+        #ui { position: absolute; bottom: 20px; left: 20px; background: rgba(0,0,0,0.8); padding: 15px; border-radius: 8px; pointer-events: none; border: 1px solid #333;}
+        #ui h1 { margin: 0 0 10px 0; font-size: 18px; color: #0fa; }
+        #ui p { margin: 5px 0; font-size: 14px; opacity: 0.8; }
+        .key { color: #0fa; font-weight: bold; }
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 24px; color: #0fa; }
+    </style>
+</head>
+<body>
+
+<div id="loading">Loading AI Models...</div>
+<div id="ui" style="display:none;">
+    <h1>Gesture Controls</h1>
+    <p><span class="key">Move Hand:</span> Position Emitter</p>
+    <p><span class="key">Pinch (Thumb+Index):</span> Expand/Explode</p>
+    <p><span class="key">Open Palm:</span> Shape = Flowers</p>
+    <p><span class="key">Fist:</span> Shape = Hearts</p>
+</div>
+
+<video id="input_video" style="display:none;" autoplay playsinline></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.158.0/three.min.js"></script>
+
+<script id="vertexShader" type="x-shader/x-vertex">
+    uniform float uTime;
+    uniform vec3 uHandPos;
+    uniform float uExpansion;
+    uniform float uShapeType; // 0=Default, 1=Flower, 2=Heart
+    
+    attribute float aSize;
+    attribute vec3 aRandom;
+    attribute vec3 aTargetFlower;
+    attribute vec3 aTargetHeart;
+
+    varying vec3 vColor;
+    varying float vOpacity;
+
+    void main() {
+        // Base particle life cycle logic
+        float life = mod(uTime * 0.5 + aRandom.x * 10.0, 10.0);
+        float normalizedLife = life / 10.0;
+
+        // Base Position (Emitter follows hand)
+        vec3 pos = uHandPos;
+
+        // Shape Morphing Logic
+        vec3 targetShape = vec3(0.0);
+        if (uShapeType > 0.5 && uShapeType < 1.5) {
+            targetShape = aTargetFlower;
+        } else if (uShapeType > 1.5) {
+            targetShape = aTargetHeart;
+        }
+
+        // If no gesture shape, use random velocity direction
+        vec3 direction = (uShapeType < 0.5) ? (aRandom - 0.5) * 2.0 : normalize(targetShape);
+        
+        // Expansion factor controlled by pinch gesture
+        float speed = 2.0 + uExpansion * 20.0;
+        
+        // Apply movement based on life cycle
+        pos += direction * normalizedLife * speed;
+        
+        // If morphing to shape, lerp towards actual shape positions
+        if(uShapeType > 0.5) {
+            pos = mix(pos, uHandPos + targetShape, pow(normalizedLife, 0.5));
+        }
+
+        // Project to screen
+        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+        
+        // Size attenuates (gets smaller) over life and distance
+        gl_PointSize = aSize * (1.0 - normalizedLife) * (300.0 / -mvPosition.z);
+        gl_Position = projectionMatrix * mvPosition;
+
+        // Pass varyings to fragment shader
+        vOpacity = 1.0 - normalizedLife;
+    }
+</script>
+
+<script id="fragmentShader" type="x-shader/x-fragment">
+    uniform vec3 uColor;
+    varying float vOpacity;
+
+    void main() {
+        // Create a soft radial point sprite (glow effect)
+        float d = distance(gl_PointCoord, vec2(0.5));
+        if (d > 0.5) discard;
+        
+        float strength = 1.0 - (d * 2.0);
+        strength = pow(strength, 2.0); // Soften edges
+
+        gl_FragColor = vec4(uColor, strength * vOpacity);
+    }
+</script>
+
+<script>
+/**
+ * CONFIGURATION & GLOBAL STATE
+ */
+const PARTICLE_COUNT = 50000; // High count thanks to Shaders
+const videoElement = document.getElementById('input_video');
+const loadingDiv = document.getElementById('loading');
+const uiDiv = document.getElementById('ui');
+
+let scene, camera, renderer, cameraUtils;
+let particleGeometry, particleMaterial, particleSystem;
+let handPhysics = { pos: new THREE.Vector3(), expansion: 0, shapeTarget: 0, color: new THREE.Color() };
+let isMobile = /Mobi|Android/i.test(navigator.userAgent);
+
+// Reduce count on mobile for performance
+const finalParticleCount = isMobile ? Math.floor(PARTICLE_COUNT * 0.3) : PARTICLE_COUNT;
+
+/**
+ * MATH UTIL: Generates target coordinates for shapes
+ */
+function generateShapePositions(count) {
+    const flowerPos = new Float32Array(count * 3);
+    const heartPos = new Float32Array(count * 3);
+
+    for (let i = 0; i < count; i++) {
+        const i3 = i * 3;
+        
+        // 1. Flower Petals logic (Parametric)
+        const tFlower = Math.random() * Math.PI * 2;
+        const petals = 5;
+        const rFlower = 2.0 * Math.sin(petals * tFlower);
+        flowerPos[i3] = rFlower * Math.cos(tFlower) + (Math.random()-0.5)*0.3;
+        flowerPos[i3+1] = rFlower * Math.sin(tFlower) + (Math.random()-0.5)*0.3;
+        flowerPos[i3+2] = (Math.random()-0.5) * 0.2;
+
+        // 2. Heart Shape logic (Parametric)
+        const tHeart = Math.random() * Math.PI * 2;
+        // Classical heart equation scaled
+        heartPos[i3] = 0.15 * (16 * Math.pow(Math.sin(tHeart), 3)); 
+        heartPos[i3+1] = 0.15 * (13 * Math.cos(tHeart) - 5 * Math.cos(2*tHeart) - 2 * Math.cos(3*tHeart) - Math.cos(4*tHeart));
+        heartPos[i3+2] = (Math.random()-0.5) * 0.2;
+    }
+    return { flowerPos, heartPos };
+}
+
+/**
+ * THREE.JS SETUP
+ */
+function initThree() {
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.z = 10;
+
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    document.body.appendChild(renderer.domElement);
+
+    // Geometry Attributes
+    particleGeometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(finalParticleCount * 3);
+    const sizes = new Float32Array(finalParticleCount);
+    const randoms = new Float32Array(finalParticleCount * 3);
+
+    for (let i = 0; i < finalParticleCount; i++) {
+        sizes[i] = Math.random() * 2.0 + 1.0;
+        randoms[i*3] = Math.random();
+        randoms[i*3+1] = Math.random();
+        randoms[i*3+2] = Math.random();
+    }
+
+    const shapes = generateShapePositions(finalParticleCount);
+
+    particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    particleGeometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+    particleGeometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 3));
+    particleGeometry.setAttribute('aTargetFlower', new THREE.BufferAttribute(shapes.flowerPos, 3));
+    particleGeometry.setAttribute('aTargetHeart', new THREE.BufferAttribute(shapes.heartPos, 3));
+
+    // Shader Material for extreme performance
+    particleMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uHandPos: { value: new THREE.Vector3(0,0,0) },
+            uExpansion: { value: 0 },
+            uColor: { value: new THREE.Color(0x00ffaa) },
+            uShapeType: { value: 0 } // 0=none, 1=flower, 2=heart
+        },
+        vertexShader: document.getElementById('vertexShader').textContent,
+        fragmentShader: document.getElementById('fragmentShader').textContent,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+
+    particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+    scene.add(particleSystem);
+
+    window.addEventListener('resize', onWindowResize, false);
+}
+
+function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+/**
+ * MEDIAPIPE HANDS SETUP & GESTURE LOGIC
+ */
+const hands = new Hands({locateFile: (file) => {
+    return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+}});
+
+hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: isMobile ? 0 : 1, // Lower complexity on mobile
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.6
+});
+
+// Callback when AI detects hands
+hands.onResults(onHandResults);
+
+function onHandResults(results) {
+    if(loadingDiv.style.display !== 'none') {
+        loadingDiv.style.display = 'none';
+        uiDiv.style.display = 'block';
+    }
+
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const landmarks = results.multiHandLandmarks[0];
+
+        // 1. Position: Map Video (0 to 1) to Three.js (-7 to 7 approx)
+        // Note: Video is mirrored by MediaPipe camera_utils by default, we counteract here if needed,
+        // but typically camera_utils handles the mirroring for self-view.
+        handPhysics.pos.x = (landmarks[9].x - 0.5) * -15; // Palm center X
+        handPhysics.pos.y = (landmarks[9].y - 0.5) * -10; // Palm center Y
+        
+        // 2. Color: Change based on X position (Hue cycle)
+        const hue = landmarks[9].x; // 0.0 to 1.0
+        handPhysics.color.setHSL(hue, 1.0, 0.5);
+
+        // 3. Gesture: Pinch (Expansion)
+        // Distance between Thumb tip (4) and Index tip (8)
+        const pinchDist = Math.hypot(landmarks[8].x - landmarks[4].x, landmarks[8].y - landmarks[4].y);
+        // Map distance to expansion factor (0 = normal, 1 = exploded)
+        handPhysics.expansion = THREE.MathUtils.lerp(handPhysics.expansion, pinchDist < 0.04 ? 1.0 : 0.0, 0.2);
+
+        // 4. Gesture: Shape Switching based on finger curl
+        if(isFist(landmarks)) {
+            handPhysics.shapeTarget = 2; // Heart
+        } else if (isOpenPalm(landmarks)) {
+            handPhysics.shapeTarget = 1; // Flower
+        } else {
+            handPhysics.shapeTarget = 0; // Normal spray
+        }
+    }
+}
+
+// Helpers for gesture detection
+function isFist(lm) {
+    // Check if tips of index, middle, ring, pinky are below their respective knuckles
+    return lm[8].y > lm[6].y && lm[12].y > lm[10].y && lm[16].y > lm[14].y && lm[20].y > lm[18].y;
+}
+
+function isOpenPalm(lm) {
+    // Check if tips are well above knuckles
+    return lm[8].y < lm[6].y && lm[12].y < lm[10].y && lm[16].y < lm[14].y && lm[20].y < lm[18].y;
+}
+
+/**
+ * MAIN ANIMATION LOOP
+ */
+const clock = new THREE.Clock();
+
+function animate() {
+    requestAnimationFrame(animate);
+    
+    const elapsedTime = clock.getElapsedTime();
+
+    // Update Uniforms with tracked hand data (smoothed via lerp inside onResults)
+    if(particleMaterial) {
+        particleMaterial.uniforms.uTime.value = elapsedTime;
+        particleMaterial.uniforms.uHandPos.value.lerp(handPhysics.pos, 0.2); // Smooth movement
+        particleMaterial.uniforms.uExpansion.value = handPhysics.expansion;
+        particleMaterial.uniforms.uColor.value.lerp(handPhysics.color, 0.1);
+        
+        // Smoothly transition shape type uniform
+        particleMaterial.uniforms.uShapeType.value = THREE.MathUtils.lerp(particleMaterial.uniforms.uShapeType.value, handPhysics.shapeTarget, 0.05);
+    }
+
+    renderer.render(scene, camera);
+}
+
+/**
+ * START APPLICATION
+ */
+initThree();
+animate();
+
+// Start camera utility provided by MediaPipe
+cameraUtils = new Camera(videoElement, {
+    onFrame: async () => {
+        await hands.send({image: videoElement});
+    },
+    width: isMobile ? 480 : 640,
+    height: isMobile ? 480 : 480
+});
+cameraUtils.start();
+
+</script>
+</body>
+</html>
